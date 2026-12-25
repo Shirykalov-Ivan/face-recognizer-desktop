@@ -1,0 +1,209 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from face_app import gui
+from face_app.core import add_employee, feature_bytes, open_db, review_face
+
+
+class MissingPhotoTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        cls.app.setApplicationName("EmployeePhotoSearchTest")
+
+    def test_missing_search_result_shows_error_without_opening(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "index.sqlite3"
+            missing = Path(folder) / "missing.pgm"
+            with patch.object(gui, "data_path", return_value=db_path):
+                window = gui.MainWindow()
+            try:
+                window.search_rows = [{"path": str(missing), "x": 1, "y": 1, "w": 30, "h": 30}]
+                window.results_list.addItem("missing.pgm")
+                window.results_list.setCurrentRow(0)
+                self.assertIn("недоступно", window.preview.text())
+                messages = []
+                window.error = messages.append
+                with patch.object(gui, "QDesktopServices") as desktop:
+                    window.open_result()
+                desktop.openUrl.assert_not_called()
+                self.assertEqual(len(messages), 1)
+                self.assertIn(str(missing), messages[0])
+            finally:
+                window.close()
+
+    def test_reviewed_list_can_restore_a_rejected_face(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db_path = Path(folder) / "index.sqlite3"
+            db = open_db(db_path)
+            employee_id = add_employee(db, "Иванов Иван")
+            other_id = add_employee(db, "Петров Пётр")
+            photo = Path(folder) / "group.jpg"
+            photo.write_bytes(b"photo")
+            photo_id = db.execute(
+                "INSERT INTO photos(path,size,mtime_ns) VALUES (?,?,?)",
+                (str(photo), photo.stat().st_size, photo.stat().st_mtime_ns),
+            ).lastrowid
+            face_id = db.execute(
+                """INSERT INTO faces(photo_id,x,y,w,h,embedding)
+                                VALUES (?,?,?,?,?,?)""",
+                (photo_id, 1, 1, 30, 30, feature_bytes(np.array([1.0, 0.0]))),
+            ).lastrowid
+            db.commit()
+            review_face(db, face_id, None)
+            db.close()
+            with patch.object(gui, "data_path", return_value=db_path):
+                window = gui.MainWindow()
+            try:
+                window.review_mode.setCurrentIndex(1)
+                self.assertEqual(window.review_list.count(), 1)
+                window.review_filter.setText("group.jpg")
+                window.review_list.setCurrentRow(0)
+                window.undo_review()
+                self.assertEqual(window.review_mode.currentData(), "pending")
+                self.assertEqual(window.review_list.count(), 1)
+                self.assertEqual(window.review_rows[window.review_list.currentRow()]["id"], face_id)
+                self.assertIsNone(window.review_employee.currentData())
+                window.review_employee.setCurrentIndex(window.review_employee.findData(employee_id))
+                window.confirm_review()
+                window.review_mode.setCurrentIndex(1)
+                self.assertEqual(window.review_list.count(), 1)
+                window.review_list.setCurrentRow(0)
+                window.review_employee.setCurrentIndex(window.review_employee.findData(other_id))
+                window.confirm_review()
+                changed = window.db.execute(
+                    "SELECT employee_id, status FROM faces WHERE id=?", (face_id,)
+                ).fetchone()
+                self.assertEqual((changed["employee_id"], changed["status"]), (other_id, "confirmed"))
+                window.review_list.setCurrentRow(0)
+                window.undo_review()
+                restored = window.db.execute(
+                    "SELECT employee_id, status FROM faces WHERE id=?", (face_id,)
+                ).fetchone()
+                self.assertEqual((restored["employee_id"], restored["status"]), (None, "unknown"))
+            finally:
+                window.close()
+
+
+class WindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.window = gui.MainWindow(self.root / "index.sqlite3")
+        self.addCleanup(self.window.close)
+        self.messages = []
+        self.window.error = self.messages.append
+        self.db = self.window.db
+        self.person = add_employee(self.db, "Петров Пётр")
+        self.window.refresh_people()
+
+    def wait_worker(self):
+        worker = self.window.thread
+        self.assertIsNotNone(worker)
+        self.assertTrue(worker.wait(10000))
+        self.app.processEvents()
+        self.assertIsNone(self.window.thread)
+
+    def test_blank_path_does_not_scan_working_directory(self):
+        self.window.folder_input.setText("   ")
+        with patch.object(gui, "ScanWorker") as worker:
+            self.window.start_scan()
+            worker.assert_not_called()
+        self.assertEqual(len(self.messages), 1)
+
+    def test_namesakes_selected_by_id(self):
+        other = add_employee(self.db, "Петров Пётр")
+        self.window.refresh_people()
+        with self.db:
+            photo = self.db.execute(
+                "INSERT INTO photos(path,size,mtime_ns) VALUES ('test.jpg',1,1)"
+            ).lastrowid
+            self.db.execute(
+                """INSERT INTO faces(photo_id,x,y,w,h,embedding,employee_id,status)
+                               VALUES (?,0,0,20,20,?,?,'suggested')""",
+                (photo, b"", other),
+            )
+        self.window.search_input.setText("петр")
+        self.window.run_search()
+        combo = self.window.person_combo
+        self.assertNotEqual(combo.itemText(0), combo.itemText(1))
+        self.window.refresh_review()
+        self.window.review_list.setCurrentRow(0)
+        self.assertEqual(self.window.review_employee.currentData(), other)
+        self.window.confirm_review()
+        self.assertEqual(self.db.execute("SELECT employee_id FROM faces").fetchone()[0], other)
+
+    def test_scan_and_reference_workers_refresh_search(self):
+        window = self.window
+        folder = self.root / "снимки"
+        folder.mkdir()
+        (folder / "test.jpg").write_bytes(b"photo")
+        ref = self.root / "ref.jpg"
+        ref.write_bytes(b"reference")
+        window.folder_input.setText(str(folder))
+        window.search_input.setText("петр")
+        window.run_search()
+        with patch.object(gui, "FaceEngine") as engine:
+            engine.return_value.extract.return_value = [((0, 0, 20, 20), np.array([1.0, 0.0]))]
+            with patch.object(gui.QFileDialog, "getOpenFileName", return_value=(str(ref), "")):
+                window.create_reference()
+                self.assertFalse(window.scan_button.isEnabled())
+                self.wait_worker()
+            self.assertEqual(window.reference_list.count(), 1)
+            window.start_scan()
+            self.assertFalse(window.ref_button.isEnabled())
+            self.assertFalse(window.remove_ref_button.isEnabled())
+            self.wait_worker()
+            self.assertEqual(window.results_list.count(), 1)
+            self.assertTrue(window.ref_button.isEnabled())
+            window.reference_list.setCurrentRow(0)
+            with patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.Yes):
+                window.remove_reference()
+                self.wait_worker()
+            self.assertEqual(window.reference_list.count(), 0)
+            self.assertEqual(window.results_list.count(), 0)
+            self.assertTrue(ref.exists())
+        self.assertFalse(self.messages)
+
+    def test_exif_rotation_matches_detector_coordinates(self):
+        import cv2
+
+        # EXIF orientation 6 rotates this landscape JPEG clockwise.
+        photo = self.root / "rotated.jpg"
+        raw = cv2.imencode(".jpg", np.zeros((60, 100, 3), dtype=np.uint8))[1].tobytes()
+        exif = bytes.fromhex("ffe1002245786966000049492a0008000000010012010300010000000600000000000000")
+        photo.write_bytes(raw[:2] + exif + raw[2:])
+        label = self.window.preview
+        label.resize(600, 600)
+        self.window.draw_preview(label, {"path": str(photo), "x": 10, "y": 70, "w": 20, "h": 20})
+        image = label.pixmap().toImage()
+        self.assertEqual((image.width(), image.height()), (360, 600))
+        self.assertGreater(image.pixelColor(60, 420).red(), 200)
+
+    def test_worker_failure_recovers_controls(self):
+        self.window.folder_input.setText(str(self.root))
+        with patch.object(gui, "FaceEngine", side_effect=FileNotFoundError("missing.onnx")):
+            self.window.start_scan()
+            self.wait_worker()
+        self.assertEqual(self.messages, ["missing.onnx"])
+        self.assertTrue(self.window.scan_button.isEnabled())
+        self.assertTrue(self.window.ref_button.isEnabled())
+        self.assertFalse(self.window.stop_button.isEnabled())
+
+
+if __name__ == "__main__":
+    unittest.main()

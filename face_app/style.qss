@@ -1,0 +1,45 @@
+QTabBar::tab {
+    background: transparent;
+    border-bottom: 3px solid transparent;
+    padding: 11px 18px 9px;
+}
+QTabBar::tab:selected {
+    border-bottom-color: palette(highlight);
+    font-weight: bold;
+}
+QTabBar::tab:hover {
+    background: palette(alternate-base);
+}
+QLineEdit, QComboBox, QListWidget {
+    background: palette(base);
+    border: 1px solid palette(midlight);
+    border-radius: 5px;
+}
+QLineEdit, QComboBox {
+    padding: 7px;
+}
+QLineEdit:focus, QComboBox:focus {
+    border-color: palette(highlight);
+}
+QPushButton {
+    padding: 7px 12px;
+}
+QListWidget {
+    padding: 4px;
+}
+QListWidget::item {
+    padding: 7px 9px;
+    border-radius: 4px;
+}
+QListWidget::item:selected {
+    color: palette(highlighted-text);
+    background: palette(highlight);
+}
+QLabel#section {
+    font-weight: bold;
+    padding: 4px 0;
+}
+QStatusBar {
+    color: palette(placeholder-text);
+    padding: 3px 6px;
+}
