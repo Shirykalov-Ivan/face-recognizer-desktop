@@ -18,6 +18,8 @@ from face_app.core import (
     delete_reference,
     employee_references,
     open_db,
+    read_image,
+    return_to_review,
     review_face,
     reviewed_faces,
     scan_archive,
@@ -91,6 +93,84 @@ class IndexTests(unittest.TestCase):
             review_face(self.db, stale_id, self.second)
         photo.write_bytes(b"valid")
         self.assertEqual(self.scan()["faces"], 3)
+
+    def test_temporary_read_error_keeps_other_decisions_after_card_deletion(self):
+        (self.archive / "group.jpg").write_bytes(b"original")
+        self.scan()
+        a, b, c = unreviewed_faces(self.db)
+        review_face(self.db, a["id"], self.first)
+        review_face(self.db, b["id"], self.second)
+        review_face(self.db, c["id"], None)
+        delete_employee(self.db, self.first)
+        with patch.object(self.engine, "extract", side_effect=OSError("offline")):
+            self.assertEqual(self.scan()["errors"], 1)
+        self.assertEqual(reviewed_faces(self.db), [])
+        self.assertEqual(self.scan()["indexed"], 1)
+        decisions = [(r["id"], r["status"]) for r in reviewed_faces(self.db)]
+        self.assertEqual(decisions, [(c["id"], "rejected"), (b["id"], "confirmed")])
+        self.assertEqual(len(unreviewed_faces(self.db)), 1)
+
+    def test_replacements_discard_old_vectors_and_reject_stale_decisions(self):
+        photo = self.archive / "one.jpg"
+        photo.write_bytes(b"one")
+        self.scan()
+        old = unreviewed_faces(self.db)[0]["id"]
+        review_face(self.db, old, self.first)
+        photo.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "изменилась"):
+            review_face(self.db, old, self.second)
+        with self.assertRaisesRegex(ValueError, "изменилась"):
+            return_to_review(self.db, old)
+        self.scan()
+        for size in range(1, 5):
+            photo.write_bytes(b"x" * size)
+            self.scan()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM faces").fetchone()[0], 1)
+        self.assertGreater(unreviewed_faces(self.db)[0]["id"], old)
+        with self.assertRaises(ValueError):
+            review_face(self.db, old, None)
+
+    def test_missing_files_hidden_only_after_completed_scan_of_their_folder(self):
+        photo = self.archive / "one.jpg"
+        photo.write_bytes(b"one")
+        self.scan()
+        face = unreviewed_faces(self.db)[0]["id"]
+        review_face(self.db, face, self.first)
+        other = self.root / "архив-2"
+        other.mkdir()
+        moved = photo.rename(other / photo.name)
+        with self.assertRaisesRegex(ValueError, "недоступно"):
+            review_face(self.db, face, None)
+        scan_archive(self.db, self.engine, other)
+        self.scan(cancelled=lambda: True)
+        self.assertEqual(len(search_faces(self.db, self.first)), 1)
+        self.scan()
+        self.assertEqual(search_faces(self.db, self.first), [])
+        self.assertEqual(reviewed_faces(self.db), [])
+        self.assertEqual(len(unreviewed_faces(self.db)), 1)
+        moved.rename(photo)
+        self.scan()
+        self.assertEqual(search_faces(self.db, self.first)[0]["id"], face)
+
+    def test_oversize_file_rejected_before_decode(self):
+        with patch("face_app.core.MAX_IMAGE_BYTES", 3), patch("face_app.core.cv2.imdecode") as decode:
+            with self.assertRaisesRegex(ValueError, "лимит"):
+                read_image(self.ref)
+            decode.assert_not_called()
+
+    def test_change_during_inference_never_commits_outdated_boxes(self):
+        photo = self.archive / "one.jpg"
+        photo.write_bytes(b"one")
+
+        def replace(path):
+            result = TestEngine().extract(path)
+            path.write_bytes(b"replacement")
+            return result
+
+        with patch.object(self.engine, "extract", side_effect=replace):
+            self.assertEqual(self.scan()["errors"], 1)
+        self.assertEqual(unreviewed_faces(self.db), [])
+        self.assertEqual(self.scan()["indexed"], 1)
 
     def test_duplicate_reference_and_removal(self):
         add_reference(self.db, self.engine, self.first, self.ref)

@@ -125,12 +125,50 @@ class WindowTests(unittest.TestCase):
             worker.assert_not_called()
         self.assertEqual(len(self.messages), 1)
 
+    def test_window_lock_is_per_database_and_released_on_close(self):
+        path = self.window.db_path
+        with self.assertRaises(gui.IndexInUseError):
+            gui.MainWindow(path)
+        independent = gui.MainWindow(self.root / "other.sqlite3")
+        independent.close()
+        self.window.close()
+        reopened = gui.MainWindow(path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.people_list.count(), 1)
+
+    def test_startup_error_releases_lock(self):
+        path = self.root / "other.sqlite3"
+        with patch.object(gui, "open_db", side_effect=OSError("unavailable")):
+            with self.assertRaises(OSError):
+                gui.MainWindow(path)
+        reopened = gui.MainWindow(path)
+        reopened.close()
+
+    def test_changed_file_is_not_previewed_or_opened(self):
+        photo = self.root / "file.png"
+        photo.write_bytes(b"original")
+        self.window.search_rows = [
+            {"path": str(photo), "size": photo.stat().st_size, "mtime_ns": photo.stat().st_mtime_ns}
+        ]
+        photo.write_bytes(b"changed content")
+        self.window.results_list.addItem(photo.name)
+        with patch.object(gui, "QDesktopServices") as desktop, patch.object(gui, "read_image") as read:
+            self.window.results_list.setCurrentRow(0)
+            self.window.open_result()
+            read.assert_not_called()
+            desktop.openUrl.assert_not_called()
+        self.assertIn("изменилась", self.window.preview.text())
+        self.assertIn("изменилась", self.messages[0])
+
     def test_namesakes_selected_by_id(self):
         other = add_employee(self.db, "Петров Пётр")
         self.window.refresh_people()
+        path = self.root / "test.jpg"
+        path.write_bytes(b"photo")
         with self.db:
             photo = self.db.execute(
-                "INSERT INTO photos(path,size,mtime_ns) VALUES ('test.jpg',1,1)"
+                "INSERT INTO photos(path,size,mtime_ns) VALUES (?,?,?)",
+                (str(path), path.stat().st_size, path.stat().st_mtime_ns),
             ).lastrowid
             self.db.execute(
                 """INSERT INTO faces(photo_id,x,y,w,h,embedding,employee_id,status)
@@ -189,7 +227,18 @@ class WindowTests(unittest.TestCase):
         photo.write_bytes(raw[:2] + exif + raw[2:])
         label = self.window.preview
         label.resize(600, 600)
-        self.window.draw_preview(label, {"path": str(photo), "x": 10, "y": 70, "w": 20, "h": 20})
+        self.window.draw_preview(
+            label,
+            {
+                "path": str(photo),
+                "x": 10,
+                "y": 70,
+                "w": 20,
+                "h": 20,
+                "size": photo.stat().st_size,
+                "mtime_ns": photo.stat().st_mtime_ns,
+            },
+        )
         image = label.pixmap().toImage()
         self.assertEqual((image.width(), image.height()), (360, 600))
         self.assertGreater(image.pixelColor(60, 420).red(), 200)

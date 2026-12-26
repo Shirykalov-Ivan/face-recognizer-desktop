@@ -1,61 +1,23 @@
 from __future__ import annotations
 
 import sqlite3
+from os import fstat
 from pathlib import Path
+from stat import S_ISREG
 
 import cv2
 import numpy as np
 
+from . import MAX_IMAGE_PIXELS
+from .database import normalize_name
+from .database import open_db as open_db
+
+MAX_IMAGE_BYTES = 128 * 1024 * 1024
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".pgm"}
 DETECTOR_NAME = "face_detection_yunet_2023mar.onnx"
 RECOGNIZER_NAME = "face_recognition_sface_2021dec.onnx"
 SUGGESTION_THRESHOLD = 0.40
 REINDEX_AFTER_DELETE = "reindex_after_employee_delete"
-
-
-def open_db(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    db.create_function("normalize_name", 1, normalize_name, deterministic=True)
-    db.execute("PRAGMA foreign_keys=ON")
-    db.execute("PRAGMA journal_mode=WAL")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS employees (
-            id INTEGER PRIMARY KEY, full_name TEXT NOT NULL,
-            search_name TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS reference_photos (
-            id INTEGER PRIMARY KEY, employee_id INTEGER NOT NULL REFERENCES employees(id),
-            path TEXT NOT NULL, embedding BLOB NOT NULL,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS photos (
-            id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
-            size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
-            indexed_at TEXT DEFAULT CURRENT_TIMESTAMP, error TEXT
-        );
-        CREATE TABLE IF NOT EXISTS faces (
-            id INTEGER PRIMARY KEY, photo_id INTEGER NOT NULL REFERENCES photos(id),
-            x INTEGER NOT NULL, y INTEGER NOT NULL, w INTEGER NOT NULL, h INTEGER NOT NULL,
-            embedding BLOB NOT NULL, employee_id INTEGER REFERENCES employees(id),
-            score REAL, status TEXT NOT NULL DEFAULT 'unknown', active INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX IF NOT EXISTS idx_faces_employee ON faces(employee_id, active, status);
-        CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id, active);
-        CREATE INDEX IF NOT EXISTS idx_pending ON faces(status, score DESC, id)
-            WHERE active=1 AND status IN ('suggested','unknown');
-        CREATE INDEX IF NOT EXISTS idx_reviewed ON faces(id DESC)
-            WHERE active=1 AND status IN ('confirmed','rejected');
-        CREATE INDEX IF NOT EXISTS idx_refs_employee ON reference_photos(employee_id);
-        CREATE INDEX IF NOT EXISTS idx_employees_search ON employees(search_name);
-    """)
-    return db
-
-
-def normalize_name(name: str) -> str:
-    return " ".join(name.casefold().replace("ё", "е").split())
 
 
 def add_employee(db: sqlite3.Connection, name: str) -> int:
@@ -96,10 +58,16 @@ def employees(db: sqlite3.Connection, query: str = "") -> list[sqlite3.Row]:
 
 
 def read_image(path: Path) -> np.ndarray:
-    data = np.fromfile(str(path), dtype=np.uint8)
+    with path.open("rb") as stream:
+        size = fstat(stream.fileno()).st_size
+        if size > MAX_IMAGE_BYTES:
+            raise ValueError(f"Файл превышает лимит {MAX_IMAGE_BYTES // (1024 * 1024)} МиБ.")
+        data = np.fromfile(stream, dtype=np.uint8, count=size)
     image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     if image is None:
         raise ValueError(f"Не удалось прочитать изображение: {path}")
+    if image.shape[0] * image.shape[1] > MAX_IMAGE_PIXELS:
+        raise ValueError("Слишком большое разрешение изображения.")
     return image
 
 
@@ -269,12 +237,11 @@ def _replace_faces(db, photo_id, found, prepared, preserve_reviews):
             )
         }
         db.execute(
-            """UPDATE faces SET active=0 WHERE photo_id=? AND active=1
-                      AND status IN ('suggested','unknown')""",
+            "DELETE FROM faces WHERE photo_id=? AND status IN ('suggested','unknown')",
             (photo_id,),
         )
     else:
-        db.execute("UPDATE faces SET active=0 WHERE photo_id=? AND active=1", (photo_id,))
+        db.execute("DELETE FROM faces WHERE photo_id=?", (photo_id,))
     for box, feature in found:
         if box in retained:
             continue
@@ -287,6 +254,8 @@ def _replace_faces(db, photo_id, found, prepared, preserve_reviews):
 
 
 def _record_error(db, path, stat, exc):
+    # Keep the last successfully indexed metadata and decisions. Queries hide failed
+    # photos until a successful scan determines whether the original changed.
     size, mtime = (stat.st_size, stat.st_mtime_ns) if stat else (0, 0)
     with db:
         db.execute(
@@ -294,11 +263,36 @@ def _record_error(db, path, stat, exc):
                       ON CONFLICT(path) DO UPDATE SET error=excluded.error""",
             (str(path), size, mtime, str(exc)[:500] or type(exc).__name__),
         )
-        db.execute(
-            """UPDATE faces SET active=0 WHERE active=1 AND
-                      photo_id=(SELECT id FROM photos WHERE path=?)""",
-            (str(path),),
-        )
+
+
+def _hide_missing(db, root, paths, cancelled):
+    """Reconcile only a completed scan, without discarding decisions on offline media."""
+    seen = {str(p) for p in paths}
+    missing = []
+    for row in db.execute(
+        "SELECT id, path FROM photos WHERE error IS NULL OR error=?", (REINDEX_AFTER_DELETE,)
+    ):
+        if cancelled and cancelled():
+            return
+        if row["path"] not in seen and Path(row["path"]).is_relative_to(root):
+            missing.append((row["id"],))
+    with db:
+        db.executemany("UPDATE photos SET error='missing' WHERE id=?", missing)
+
+
+def _same_file(stat, size, mtime_ns):
+    return S_ISREG(stat.st_mode) and (stat.st_size, stat.st_mtime_ns) == (size, mtime_ns)
+
+
+def require_current_photo(row) -> Path:
+    path = Path(row["path"])
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise ValueError(f"Исходное фото недоступно. Проверьте путь и обновите индекс.\n{path}") from exc
+    if not _same_file(stat, row["size"], row["mtime_ns"]):
+        raise ValueError("Фотография изменилась. Запустите индексацию заново.")
+    return path
 
 
 def scan_archive(
@@ -319,11 +313,13 @@ def scan_archive(
             old = db.execute(
                 "SELECT id, size, mtime_ns, error FROM photos WHERE path=?", (str(path),)
             ).fetchone()
-            unchanged = old is not None and (old["size"], old["mtime_ns"]) == (stat.st_size, stat.st_mtime_ns)
+            unchanged = old is not None and _same_file(stat, old["size"], old["mtime_ns"])
             if unchanged and not old["error"]:
                 stats["skipped"] += 1
                 continue
             found = engine.extract(path)
+            if not _same_file(path.stat(), stat.st_size, stat.st_mtime_ns):
+                raise ValueError("Файл изменился во время индексации.")
             with db:
                 if not db.in_transaction:
                     db.execute("BEGIN IMMEDIATE")
@@ -344,8 +340,7 @@ def scan_archive(
                         "INSERT INTO photos(path,size,mtime_ns) VALUES (?,?,?)",
                         (str(path), stat.st_size, stat.st_mtime_ns),
                     ).lastrowid
-                preserve_reviews = unchanged and old["error"] == REINDEX_AFTER_DELETE
-                _replace_faces(db, photo_id, found, prepared, preserve_reviews)
+                _replace_faces(db, photo_id, found, prepared, preserve_reviews=unchanged)
                 stamp = (version, db.total_changes)
             stats["indexed"] += 1
             stats["faces"] += len(found)
@@ -355,13 +350,15 @@ def scan_archive(
         finally:
             if progress:
                 progress(number, len(paths), str(path))
+    else:
+        _hide_missing(db, root, paths, cancelled)
     return stats
 
 
 def search_faces(db: sqlite3.Connection, employee_id: int) -> list[sqlite3.Row]:
     return db.execute(
         """SELECT f.id, f.x, f.y, f.w, f.h,
-        CASE WHEN f.status='suggested' THEN f.score END AS score, f.status, p.path
+        CASE WHEN f.status='suggested' THEN f.score END AS score, f.status, p.path, p.size, p.mtime_ns
         FROM faces f JOIN photos p ON p.id=f.photo_id
         WHERE f.active=1 AND f.employee_id=? AND f.status IN ('confirmed','suggested')
         AND (p.error IS NULL OR p.error=?)
@@ -370,8 +367,22 @@ def search_faces(db: sqlite3.Connection, employee_id: int) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def _check_review_target(db, face_id):
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    row = db.execute(
+        """SELECT p.path, p.size, p.mtime_ns FROM faces f JOIN photos p ON p.id=f.photo_id
+           WHERE f.id=? AND f.active=1 AND (p.error IS NULL OR p.error=?)""",
+        (face_id, REINDEX_AFTER_DELETE),
+    ).fetchone()
+    if row is None:
+        raise ValueError("Лицо не найдено в актуальном индексе.")
+    require_current_photo(row)
+
+
 def review_face(db: sqlite3.Connection, face_id: int, employee_id: int | None) -> None:
     with db:
+        _check_review_target(db, face_id)
         cur = db.execute(
             """UPDATE faces SET employee_id=?, score=NULL, status=?
                             WHERE id=? AND active=1""",
@@ -384,6 +395,7 @@ def review_face(db: sqlite3.Connection, face_id: int, employee_id: int | None) -
 def return_to_review(db: sqlite3.Connection, face_id: int) -> None:
     """Make a completed decision pending again without re-reading the photo."""
     with db:
+        _check_review_target(db, face_id)
         cur = db.execute(
             """UPDATE faces SET employee_id=NULL, score=NULL, status='unknown'
                             WHERE id=? AND active=1 AND status IN ('confirmed','rejected')""",
@@ -396,7 +408,7 @@ def return_to_review(db: sqlite3.Connection, face_id: int) -> None:
 def _review_rows(db, processed, limit, query, offset):
     sql = """SELECT f.id, f.x, f.y, f.w, f.h, f.employee_id, f.status,
                     CASE WHEN f.status='suggested' THEN f.score END AS score,
-                    p.path, e.full_name
+                    p.path, p.size, p.mtime_ns, e.full_name
              FROM faces f JOIN photos p ON p.id=f.photo_id
              LEFT JOIN employees e ON e.id=f.employee_id
              WHERE f.active=1 AND (p.error IS NULL OR p.error=?)"""

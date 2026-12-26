@@ -19,8 +19,6 @@ dist/
 Thumbs.db
 
 # Photo archives, references and local indexes
-demo_data/archive/
-demo_data/references/
 *.zip
 *.sqlite*
 *.db
@@ -33,6 +31,7 @@ demo_data/references/
 *.[tT][iI][fF]
 *.[tT][iI][fF][fF]
 *.[pP][gG][mM]
-!docs/screenshots/people.png
+!docs/screenshots/cards.png
+!docs/screenshots/search.png
 
 wheels/
