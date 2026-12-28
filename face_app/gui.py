@@ -29,6 +29,8 @@ from .core import (
     require_current_photo,
     scan_archive,
 )
+from .monitor import signature
+from .storage import relocate_storage
 from .tabs import USER_ROLE
 from .tabs.indexing import IndexingTab
 from .tabs.people import PeopleTab
@@ -83,9 +85,11 @@ class DatabaseWorker(QThread):
 class ScanWorker(DatabaseWorker):
     progress = Signal(int, int, str)
 
-    def __init__(self, db_path: Path, folder: Path):
+    def __init__(self, db_path, row, automatic):
         super().__init__(db_path)
-        self.folder = folder
+        self.row = row
+        self.automatic = automatic
+        self.mark = None
         self.last_update = 0
 
     def report(self, number, total, path):
@@ -95,7 +99,19 @@ class ScanWorker(DatabaseWorker):
             self.last_update = now
 
     def process(self, db):
-        return scan_archive(db, FaceEngine(MODEL_DIR), self.folder, self.report, self.isInterruptionRequested)
+        def observed(snapshot):
+            self.mark = signature(snapshot)
+
+        return scan_archive(
+            db,
+            FaceEngine(MODEL_DIR),
+            Path(self.row["root"]),
+            self.report,
+            self.isInterruptionRequested,
+            automatic=self.automatic,
+            observed=observed,
+            storage_id=self.row["id"],
+        )
 
 
 class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
@@ -128,12 +144,13 @@ class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
         tabs.addTab(self.make_people_tab(), "Сотрудники")
-        tabs.addTab(self.make_index_tab(), "Индексация")
+        tabs.addTab(self.make_index_tab(), "Хранилища")
         tabs.addTab(self.make_search_tab(), "Поиск")
         self.review_tab = self.make_review_tab()
         tabs.addTab(self.review_tab, "Проверка")
         self.setCentralWidget(tabs)
         self.statusBar().showMessage(f"База: {self.db_path}")
+        self.reload_storages()
         self.refresh_people()
         self.refresh_review()
 
@@ -148,10 +165,8 @@ class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
         self.ref_button.setEnabled(idle and selected)
         self.remove_ref_button.setEnabled(idle and self.reference_list.currentItem() is not None)
         self.delete_button.setEnabled(idle and selected)
-        self.scan_button.setEnabled(idle)
-        self.folder_input.setEnabled(idle)
-        self.choose_button.setEnabled(idle)
-        self.stop_button.setEnabled(isinstance(self.thread, ScanWorker))
+        self.update_storage_controls(idle)
+        self.stop_button.setEnabled(isinstance(self.thread, ScanWorker) or bool(self.moving))
         self.review_tab.setEnabled(idle)
 
     def create_reference(self):
@@ -183,29 +198,34 @@ class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
         if answer == QMessageBox.StandardButton.Yes:
             self.start_worker(DatabaseWorker(self.db_path, lambda db: delete_reference(db, ref_id)))
 
-    def start_scan(self):
-        if self.thread:
-            return
-        raw = self.folder_input.text().strip()
-        if not raw or not Path(raw).is_dir():
-            self.error("Укажите существующую папку с фотографиями.")
-            return
+    def launch_move(self, key, folder):
+        def move(db):
+            relocate_storage(db, key, folder, QThread.currentThread().isInterruptionRequested)
+
+        self.start_worker(DatabaseWorker(self.db_path, move))
+
+    def launch_scan(self, row, automatic):
         self.progress.setRange(0, 0)
-        self.scan_status.setText("Поиск фотографий…")
-        worker = ScanWorker(self.db_path, Path(raw))
+        self.scan_status.setText(f"Поиск фотографий в {row['root']}…")
+        worker = ScanWorker(self.db_path, row, automatic)
         worker.progress.connect(self.update_progress)
         self.start_worker(worker)
 
     def start_worker(self, worker):
+        if self.thread is not None:
+            return
         self.thread = worker
         self.thread.finished.connect(self.worker_finished)
         self.update_controls()
-        if not isinstance(worker, ScanWorker):
+        if self.moving:
+            self.statusBar().showMessage("Проверка содержимого нового хранилища…")
+        elif not isinstance(worker, ScanWorker):
             self.statusBar().showMessage("Обновление эталонов и совпадений…")
         self.thread.start()
 
     def stop_scan(self):
-        if isinstance(self.thread, ScanWorker):
+        self.schedule.pending.clear()
+        if isinstance(self.thread, ScanWorker) or self.moving:
             self.thread.requestInterruption()
             self.stop_button.setEnabled(False)
             self.scan_status.setText("Останавливаю индексацию…")
@@ -216,19 +236,38 @@ class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
         worker.deleteLater()
         self.update_controls()
         self.statusBar().showMessage(f"База: {self.db_path}")
-        if isinstance(worker, ScanWorker) and not worker.error:
-            self.scan_done(worker.result)
-            return
         if isinstance(worker, ScanWorker):
-            self.progress.setRange(0, 1)
-            self.progress.reset()
-            self.scan_status.setText("Индексация остановлена из-за ошибки.")
+            key = worker.row["id"]
+            if worker.mark is not None or not worker.automatic:
+                self.schedule.record(worker.row, worker.mark)
+            if worker.mark is not None:
+                self.schedule.online[key] = True
+            if worker.error:
+                self.progress.setRange(0, 1)
+                self.progress.reset()
+                self.scan_status.setText(f"{worker.row['root']} — {worker.error}")
+                if not worker.automatic:
+                    self.error(worker.error)
+            else:
+                self.scan_done(worker.result, worker.row["root"])
+            self.reload_storages()
+        elif self.moving:
+            key = self.moving
+            self.moving = None
+            if not worker.error:
+                self.schedule.reset(key)
+                self.reload_storages(key)
+                self.scan_status.setText("Путь изменён. Разметка сохранена.")
+            else:
+                self.error(worker.error)
         else:
             self.refresh_people()
+            if worker.error:
+                self.error(worker.error)
+        self.update_controls()
         self.refresh_review()
         self.show_search_results()
-        if worker.error:
-            self.error(worker.error)
+        self.run_pending()
 
     def open_result(self):
         index = self.results_list.currentRow()
@@ -271,6 +310,15 @@ class MainWindow(QMainWindow, PeopleTab, IndexingTab, SearchTab, ReviewTab):
         if self.thread is not None:
             self.stop_scan()
             self.statusBar().showMessage("Дождитесь завершения операции и закройте окно ещё раз.")
+            event.ignore()
+            return
+        self.monitor_timer.stop()
+        self.initial_probe.stop()
+        self.closed = True
+        if self.probe and self.probe.isRunning():
+            self.probe.requestInterruption()
+            self.setEnabled(False)
+            self.statusBar().showMessage("Завершаю проверку доступности хранилищ…")
             event.ignore()
             return
         self._resources.close()

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import sqlite3
+import time
 from os import fstat
 from pathlib import Path
 from stat import S_ISREG
@@ -11,6 +13,7 @@ import numpy as np
 from . import MAX_IMAGE_PIXELS
 from .database import normalize_name
 from .database import open_db as open_db
+from .storage import add_storage, digest
 
 MAX_IMAGE_BYTES = 128 * 1024 * 1024
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff", ".pgm"}
@@ -253,31 +256,61 @@ def _replace_faces(db, photo_id, found, prepared, preserve_reviews):
         )
 
 
-def _record_error(db, path, stat, exc):
-    # Keep the last successfully indexed metadata and decisions. Queries hide failed
-    # photos until a successful scan determines whether the original changed.
+def _record_error(db, path, stat, exc, key, relative):
+    # Keep successful metadata and decisions until we can verify the original again.
     size, mtime = (stat.st_size, stat.st_mtime_ns) if stat else (0, 0)
     with db:
         db.execute(
-            """INSERT INTO photos(path,size,mtime_ns,error) VALUES (?,?,?,?)
+            """INSERT INTO photos(path,size,mtime_ns,error,storage_id,relative_path) VALUES (?,?,?,?,?,?)
                       ON CONFLICT(path) DO UPDATE SET error=excluded.error""",
-            (str(path), size, mtime, str(exc)[:500] or type(exc).__name__),
+            (str(path), size, mtime, str(exc)[:500] or type(exc).__name__, key, relative),
         )
 
 
-def _hide_missing(db, root, paths, cancelled):
-    """Reconcile only a completed scan, without discarding decisions on offline media."""
-    seen = {str(p) for p in paths}
+def _hide_missing(db, key, paths, cancelled):
     missing = []
     for row in db.execute(
-        "SELECT id, path FROM photos WHERE error IS NULL OR error=?", (REINDEX_AFTER_DELETE,)
+        "SELECT id,path FROM photos WHERE storage_id=? AND (error IS NULL OR error=?)",
+        (key, REINDEX_AFTER_DELETE),
     ):
         if cancelled and cancelled():
             return
-        if row["path"] not in seen and Path(row["path"]).is_relative_to(root):
+        if Path(row["path"]) not in paths:
             missing.append((row["id"],))
     with db:
         db.executemany("UPDATE photos SET error='missing' WHERE id=?", missing)
+        db.execute("UPDATE storages SET last_scan=CURRENT_TIMESTAMP WHERE id=?", (key,))
+
+
+def archive_snapshot(root, cancelled=None):
+    """Propagate directory errors so a partial listing cannot hide an entire subtree."""
+    files = {}
+
+    def fail(exc):
+        raise exc
+
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        if cancelled and cancelled():
+            return None
+        base = Path(folder)
+        dirs[:] = [
+            d
+            for d in dirs
+            if not (base / d).is_symlink() and (os.name != "nt" or (base / d).resolve().is_relative_to(root))
+        ]
+        for name in names:
+            if cancelled and cancelled():
+                return None
+            path = base / name
+            if path.suffix.lower() not in IMAGE_SUFFIXES or path.is_symlink():
+                continue
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            if S_ISREG(stat.st_mode):
+                files[path] = (stat.st_size, stat.st_mtime_ns)
+    return files
 
 
 def _same_file(stat, size, mtime_ns):
@@ -296,12 +329,34 @@ def require_current_photo(row) -> Path:
 
 
 def scan_archive(
-    db: sqlite3.Connection, engine: FaceEngine, root: Path, progress=None, cancelled=None
+    db: sqlite3.Connection,
+    engine: FaceEngine,
+    root: Path,
+    progress=None,
+    cancelled=None,
+    *,
+    automatic=False,
+    observed=None,
+    storage_id=None,
 ) -> dict[str, int]:
     root = root.resolve()
     if not root.is_dir():
         raise ValueError("Папка архива не найдена.")
-    paths = sorted(p for p in root.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file())
+    row = db.execute("SELECT id,enabled FROM storages WHERE root=?", (str(root),)).fetchone()
+    if storage_id is not None and (not row or row["id"] != storage_id):
+        raise ValueError("Путь к хранилищу изменился. Проверьте подключение.")
+    if row and not row["enabled"]:
+        raise ValueError("Хранилище отключено.")
+    key = row["id"] if row else add_storage(db, root)
+    snapshot = archive_snapshot(root, cancelled)
+    if snapshot is None:
+        return {"total": 0, "indexed": 0, "skipped": 0, "errors": 0, "faces": 0}
+    if observed:
+        observed(snapshot)
+    paths = sorted(snapshot)
+    if automatic and paths:
+        # All files get a settling period together, not a sleep per photo.
+        time.sleep(1)
     stats = {"total": len(paths), "indexed": 0, "skipped": 0, "errors": 0, "faces": 0}
     prepared = stamp = None
     for number, path in enumerate(paths, 1):
@@ -310,11 +365,29 @@ def scan_archive(
         stat = None
         try:
             stat = path.stat()
+            if automatic and not _same_file(stat, *snapshot[path]):
+                raise ValueError("Файл ещё копируется.")
             old = db.execute(
-                "SELECT id, size, mtime_ns, error FROM photos WHERE path=?", (str(path),)
+                "SELECT id,size,mtime_ns,error,sha256 FROM photos WHERE storage_id=? AND relative_path=?",
+                (key, str(path.relative_to(root))),
             ).fetchone()
             unchanged = old is not None and _same_file(stat, old["size"], old["mtime_ns"])
+            if stat.st_size > MAX_IMAGE_BYTES:
+                raise ValueError("Файл превышает лимит размера.")
+            if unchanged and not old["error"] and old["sha256"]:
+                stats["skipped"] += 1
+                continue
+            checksum = digest(path)
+            if old and old["sha256"]:
+                unchanged = checksum == old["sha256"]
             if unchanged and not old["error"]:
+                if not _same_file(path.stat(), stat.st_size, stat.st_mtime_ns):
+                    raise ValueError("Файл изменился во время проверки.")
+                with db:
+                    db.execute(
+                        "UPDATE photos SET sha256=?,mtime_ns=? WHERE id=?",
+                        (checksum, stat.st_mtime_ns, old["id"]),
+                    )
                 stats["skipped"] += 1
                 continue
             found = engine.extract(path)
@@ -332,13 +405,21 @@ def scan_archive(
                     photo_id = old["id"]
                     db.execute(
                         """UPDATE photos SET size=?, mtime_ns=?, indexed_at=CURRENT_TIMESTAMP,
-                                  error=NULL WHERE id=?""",
-                        (stat.st_size, stat.st_mtime_ns, photo_id),
+                                  error=NULL,sha256=? WHERE id=?""",
+                        (stat.st_size, stat.st_mtime_ns, checksum, photo_id),
                     )
                 else:
                     photo_id = db.execute(
-                        "INSERT INTO photos(path,size,mtime_ns) VALUES (?,?,?)",
-                        (str(path), stat.st_size, stat.st_mtime_ns),
+                        """INSERT INTO photos(path,size,mtime_ns,storage_id,relative_path,sha256)
+                           VALUES (?,?,?,?,?,?)""",
+                        (
+                            str(path),
+                            stat.st_size,
+                            stat.st_mtime_ns,
+                            key,
+                            str(path.relative_to(root)),
+                            checksum,
+                        ),
                     ).lastrowid
                 _replace_faces(db, photo_id, found, prepared, preserve_reviews=unchanged)
                 stamp = (version, db.total_changes)
@@ -346,24 +427,34 @@ def scan_archive(
             stats["faces"] += len(found)
         except (OSError, ValueError, cv2.error) as exc:
             stats["errors"] += 1
-            _record_error(db, path, stat, exc)
+            _record_error(db, path, stat, exc, key, str(path.relative_to(root)))
         finally:
             if progress:
                 progress(number, len(paths), str(path))
     else:
-        _hide_missing(db, root, paths, cancelled)
+        if not (cancelled and cancelled()) and root.is_dir():
+            _hide_missing(db, key, snapshot, cancelled)
     return stats
 
 
-def search_faces(db: sqlite3.Connection, employee_id: int) -> list[sqlite3.Row]:
+def search_faces(db: sqlite3.Connection, employee_id: int, storage_ids=None) -> list[sqlite3.Row]:
+    scope = ""
+    args = [employee_id, REINDEX_AFTER_DELETE]
+    if storage_ids is not None:
+        if not storage_ids:
+            return []
+        scope = " AND p.storage_id IN (" + ",".join("?" for _ in storage_ids) + ")"
+        args.extend(storage_ids)
     return db.execute(
         """SELECT f.id, f.x, f.y, f.w, f.h,
         CASE WHEN f.status='suggested' THEN f.score END AS score, f.status, p.path, p.size, p.mtime_ns
         FROM faces f JOIN photos p ON p.id=f.photo_id
         WHERE f.active=1 AND f.employee_id=? AND f.status IN ('confirmed','suggested')
         AND (p.error IS NULL OR p.error=?)
-        ORDER BY f.status, p.path, f.id""",
-        (employee_id, REINDEX_AFTER_DELETE),
+        """
+        + scope
+        + " ORDER BY f.status, p.path, f.id",
+        args,
     ).fetchall()
 
 

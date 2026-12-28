@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import suppress
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _TABLES = {
     "employees": """CREATE TABLE employees (
@@ -57,35 +57,50 @@ def _upgrade(db: sqlite3.Connection) -> None:
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == SCHEMA_VERSION:
             return
-        if version != 0:
+        if version not in (0, 1):
             raise ValueError("Эта база создана более новой версией приложения.")
-        existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if existing:
-            if not existing.issuperset(_TABLES):
-                raise ValueError("Неизвестная структура базы. Обновление отменено.")
-            for name in _TABLES:
-                db.execute(f"ALTER TABLE {name} RENAME TO legacy_{name}")
-        for create in _TABLES.values():
-            db.execute(create)
-        if existing:
-            db.execute(
-                "INSERT INTO employees SELECT id,full_name,search_name,created_at FROM legacy_employees"
-            )
-            db.execute("""INSERT INTO reference_photos
-                          SELECT id,employee_id,path,embedding,created_at FROM legacy_reference_photos""")
-            db.execute("INSERT INTO photos SELECT id,path,size,mtime_ns,indexed_at,error FROM legacy_photos")
-            db.execute("""INSERT INTO faces
-                          SELECT id,photo_id,x,y,w,h,embedding,employee_id,score,status,active,created_at
-                          FROM legacy_faces""")
-            # Allocate new IDs above the old high-water mark, including retired faces.
-            db.execute("DELETE FROM faces WHERE active=0")
-            for name in reversed(_TABLES):
-                db.execute(f"DROP TABLE legacy_{name}")
-        for create_index in _INDEXES:
-            db.execute(create_index)
+        if version == 0:
+            _create_v1(db)
+        db.execute("""CREATE TABLE storages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, root TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            mode TEXT NOT NULL DEFAULT 'watch'
+                CHECK(mode IN ('manual','startup','watch','interval','connect')),
+            minutes INTEGER NOT NULL DEFAULT 15 CHECK(minutes BETWEEN 1 AND 1440),
+            last_scan TEXT
+        )""")
+        db.execute("ALTER TABLE photos ADD COLUMN storage_id INTEGER REFERENCES storages(id)")
+        db.execute("ALTER TABLE photos ADD COLUMN relative_path TEXT")
+        db.execute("ALTER TABLE photos ADD COLUMN sha256 TEXT")
+        db.execute("CREATE UNIQUE INDEX idx_storage_photo ON photos(storage_id,relative_path)")
         if db.execute("PRAGMA foreign_key_check").fetchone():
             raise sqlite3.IntegrityError("Нарушена целостность базы, обновление отменено.")
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _create_v1(db: sqlite3.Connection) -> None:
+    existing = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if existing:
+        if not existing.issuperset(_TABLES):
+            raise ValueError("Неизвестная структура базы. Обновление отменено.")
+        for name in _TABLES:
+            db.execute(f"ALTER TABLE {name} RENAME TO legacy_{name}")
+    for create in _TABLES.values():
+        db.execute(create)
+    if existing:
+        db.execute("INSERT INTO employees SELECT id,full_name,search_name,created_at FROM legacy_employees")
+        db.execute("""INSERT INTO reference_photos
+                      SELECT id,employee_id,path,embedding,created_at FROM legacy_reference_photos""")
+        db.execute("INSERT INTO photos SELECT id,path,size,mtime_ns,indexed_at,error FROM legacy_photos")
+        db.execute("""INSERT INTO faces
+                      SELECT id,photo_id,x,y,w,h,embedding,employee_id,score,status,active,created_at
+                      FROM legacy_faces""")
+        # Allocate new IDs above the old high-water mark, including retired faces.
+        db.execute("DELETE FROM faces WHERE active=0")
+        for name in reversed(_TABLES):
+            db.execute(f"DROP TABLE legacy_{name}")
+    for create_index in _INDEXES:
+        db.execute(create_index)
 
 
 def _private_files(path: Path) -> None:

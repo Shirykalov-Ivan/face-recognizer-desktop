@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QSplitter,
     QVBoxLayout,
@@ -35,6 +36,12 @@ class SearchTab:
         button.clicked.connect(self.run_search)
         row.addWidget(self.search_input)
         row.addWidget(button)
+        self.scope_ids = set()
+        self.scope_button = QPushButton("Все хранилища")
+        self.scope_menu = QMenu(self.scope_button)
+        self.scope_button.setMenu(self.scope_menu)
+        self.scope_menu.triggered.connect(self.change_scope)
+        row.addWidget(self.scope_button)
         layout.addLayout(row)
         self.person_combo = QComboBox()
         self.person_combo.currentIndexChanged.connect(self.show_search_results)
@@ -54,6 +61,36 @@ class SearchTab:
         layout.addWidget(self.search_info)
         return page
 
+    def rebuild_scope(self):
+        self.scope_ids.intersection_update(self.archives)
+        self.scope_menu.clear()
+        all_action = self.scope_menu.addAction("Все хранилища")
+        all_action.setCheckable(True)
+        all_action.setChecked(not self.scope_ids)
+
+        self.scope_menu.addSeparator()
+        for key, row in self.archives.items():
+            action = self.scope_menu.addAction(row["root"].replace("&", "&&"))
+            action.setCheckable(True)
+            action.setChecked(key in self.scope_ids)
+            action.setData(key)
+        self.update_scope_label()
+
+    def update_scope_label(self):
+        label = f"Выбрано папок: {len(self.scope_ids)}" if self.scope_ids else "Все хранилища"
+        self.scope_button.setText(label)
+
+    def change_scope(self, action):
+        key = action.data()
+        if key is None:
+            self.scope_ids.clear()
+        else:
+            self.scope_ids.symmetric_difference_update({key})
+        for item in self.scope_menu.actions():
+            item.setChecked(item.data() in self.scope_ids if item.data() else not self.scope_ids)
+        self.update_scope_label()
+        self.show_search_results()
+
     def run_search(self):
         selected = self.person_combo.currentData()
         self.person_combo.blockSignals(True)
@@ -72,7 +109,7 @@ class SearchTab:
         self.results_list.clear()
         self.preview.clear()
         employee_id = self.person_combo.currentData()
-        self.search_rows = search_faces(self.db, employee_id) if employee_id else []
+        self.search_rows = search_faces(self.db, employee_id, self.scope_ids or None) if employee_id else []
         for row in self.search_rows:
             status = "подтверждено" if row["status"] == "confirmed" else "предположение"
             item = QListWidgetItem(f"{Path(row['path']).name} — {status}{score_label(row)}")

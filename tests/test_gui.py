@@ -217,6 +217,71 @@ class WindowTests(unittest.TestCase):
             self.assertTrue(ref.exists())
         self.assertFalse(self.messages)
 
+    def test_storages_queue_filters_and_reconnect(self):
+        window = self.window
+        window.initial_probe.stop()
+        window.monitor_timer.stop()
+        folders = [self.root / name for name in ("Архив", "Сотрудники")]
+        with patch.object(gui, "FaceEngine") as engine, patch("face_app.core.time.sleep"):
+            engine.return_value.extract.return_value = [((0, 0, 20, 20), np.array([1.0, 0.0]))]
+            for folder in folders:
+                folder.mkdir()
+                with patch.object(gui.QFileDialog, "getExistingDirectory", return_value=str(folder)):
+                    window.choose_button.click()
+                self.assertIsNone(window.thread)
+                window.scan_button.click()
+                self.wait_worker()
+                (folder / "test.jpg").write_bytes(b"photo")
+            window.check_archives()
+            self.assertTrue(window.probe.wait(5000))
+            self.app.processEvents()
+            self.assertEqual(len(window.schedule.pending), 1)
+            first_worker = window.thread
+            self.assertTrue(first_worker.wait(5000))
+            self.app.processEvents()
+            self.assertIsNot(window.thread, first_worker)
+            self.wait_worker()
+            self.assertEqual(engine.return_value.extract.call_count, 2)
+            for row in window.review_rows:
+                review_face(self.db, row["id"], self.person)
+            window.search_input.setText("петров")
+            window.run_search()
+            self.assertEqual(window.results_list.count(), 2)
+            actions = window.scope_menu.actions()
+            actions[2].trigger()
+            self.assertEqual(len(window.search_rows), 1)
+            self.assertEqual(Path(window.search_rows[0]["path"]).parent, folders[0].resolve())
+            actions[3].trigger()
+            self.assertEqual(window.results_list.count(), 2)
+            actions[0].trigger()
+            self.assertFalse(window.scope_ids)
+            window.storage_list.setCurrentItem(window.storage_list.topLevelItem(0))
+            window.toggle_button.click()
+            self.assertFalse(window.scan_button.isEnabled())
+            self.assertEqual(window.results_list.count(), 2)
+            window.toggle_button.click()
+            self.assertTrue(window.scan_button.isEnabled())
+            window.mode_combo.setCurrentIndex(window.mode_combo.findData("interval"))
+            window.mode_combo.activated.emit(window.mode_combo.currentIndex())
+            window.minutes.setValue(45)
+            window.minutes.editingFinished.emit()
+            self.assertEqual(window.current_archive()["minutes"], 45)
+            moved = folders[0].rename(self.root / "Перенос")
+            with patch.object(gui.QFileDialog, "getExistingDirectory", return_value=str(moved)):
+                window.move_button.click()
+                self.wait_worker()
+            self.assertEqual(window.current_archive()["root"], str(moved.resolve()))
+            self.assertEqual(len(window.search_rows), 2)
+            with patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.No):
+                window.forget_button.click()
+                self.assertEqual(len(window.archives), 2)
+            with patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.Yes):
+                window.forget_button.click()
+                self.assertEqual(len(window.archives), 1)
+                self.assertEqual(len(window.search_rows), 1)
+            self.assertTrue((moved / "test.jpg").exists())
+            self.assertFalse(self.messages)
+
     def test_exif_rotation_matches_detector_coordinates(self):
         import cv2
 
